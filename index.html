@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TSA Delft — Kapı</title>
+<style>
+  body { font-family: -apple-system, "Segoe UI", Arial, sans-serif; margin: 0; padding: 12px; text-align: center; color: #222; background: #fff; }
+  h2 { margin: 8px 0 12px; }
+  select { font-size: 18px; padding: 10px; width: 100%; max-width: 420px; border-radius: 8px; }
+  #count { color: #555; margin: 8px 0; min-height: 20px; }
+  #reader { width: 100%; max-width: 420px; margin: 8px auto; }
+  #start { font-size: 20px; padding: 14px 24px; border: 0; border-radius: 10px; background: #c62828; color: #fff; margin: 8px 0; }
+  #result { font-size: 24px; font-weight: bold; padding: 18px 12px; border-radius: 12px; margin: 8px auto; max-width: 420px; min-height: 30px; }
+  .ok { background: #e8f5e9; color: #1b5e20; }
+  .bad { background: #ffebee; color: #b71c1c; }
+  .wait { background: #f2f2f2; color: #333; }
+</style>
+</head>
+<body>
+  <h2>TSA Delft — Kapı</h2>
+  <select id="event"><option value="">Etkinlikler yükleniyor…</option></select>
+  <div id="count"></div>
+  <button id="start">📷 Taramayı başlat</button>
+  <div id="reader"></div>
+  <div id="result"></div>
+
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+  <script>
+    // Paste your web app URL here (Script Properties → WEBAPP_URL; it ends in /exec).
+    const WEBAPP_URL = 'BURAYA_WEB_APP_URL';
+
+    const $ = id => document.getElementById(id);
+    let busy = false, lastCode = '', lastTime = 0;
+
+    function show(text, cls) { $('result').textContent = text; $('result').className = cls; }
+    function showCount(c) { $('count').textContent = c ? 'İçeride: ' + c.inside + ' / ' + c.paid + ' bilet' : ''; }
+
+    // Short sound (and vibration on Android): high = OK, low = problem.
+    function beep(ok) {
+      try {
+        const ctx = beep.ctx || (beep.ctx = new (window.AudioContext || window.webkitAudioContext)());
+        const o = ctx.createOscillator(), g = ctx.createGain();
+        o.frequency.value = ok ? 880 : 220;
+        g.gain.value = 0.2;
+        o.connect(g); g.connect(ctx.destination);
+        o.start(); o.stop(ctx.currentTime + (ok ? 0.15 : 0.4));
+      } catch (e) {}
+      if (navigator.vibrate) navigator.vibrate(ok ? 100 : [100, 80, 100]);
+    }
+
+    // Loads the events that are still open, with how many paid tickets have checked in.
+    function loadEvents() {
+      fetch(WEBAPP_URL + '?action=events').then(r => r.json()).then(list => {
+        const sel = $('event');
+        sel.innerHTML = '<option value="">Etkinlik seç…</option>';
+        list.forEach(ev => {
+          const o = document.createElement('option');
+          o.value = ev.id;
+          o.textContent = ev.name + (ev.date ? ' — ' + ev.date : '');
+          o.dataset.inside = ev.inside;
+          o.dataset.paid = ev.paid;
+          sel.appendChild(o);
+        });
+        let saved = '';
+        try { saved = localStorage.getItem('tsaEvent') || ''; } catch (e) {}
+        if (saved && list.some(ev => ev.id === saved)) sel.value = saved;
+        else if (list.length === 1) sel.value = list[0].id;
+        onEventChange();
+      }).catch(() => show('Etkinlikler yüklenemedi. İnternet bağlantısını ve WEBAPP_URL ayarını kontrol et.', 'bad'));
+    }
+
+    function onEventChange() {
+      const o = $('event').selectedOptions[0];
+      try { localStorage.setItem('tsaEvent', $('event').value); } catch (e) {}
+      showCount(o && o.value ? { inside: o.dataset.inside, paid: o.dataset.paid } : null);
+    }
+    $('event').addEventListener('change', onEventChange);
+
+    // Checks a scanned ticket for the selected event.
+    function check(code) {
+      const eventId = $('event').value;
+      if (!eventId) { show('Önce etkinliği seç', 'bad'); beep(false); return; }
+      const now = Date.now();
+      if (busy || (code === lastCode && now - lastTime < 4000)) return; // the same ticket held in view is checked once
+      busy = true; lastCode = code; lastTime = now;
+      show('Kontrol ediliyor…', 'wait');
+      fetch(WEBAPP_URL, { method: 'POST', body: new URLSearchParams({ action: 'checkin', code: code, event: eventId }) })
+        .then(r => r.json())
+        .then(d => {
+          show(d.ok ? '✅ ' + d.name : '❌ ' + d.reason, d.ok ? 'ok' : 'bad');
+          beep(d.ok);
+          if (d.count) {
+            showCount(d.count);
+            const o = $('event').selectedOptions[0];
+            if (o) { o.dataset.inside = d.count.inside; o.dataset.paid = d.count.paid; }
+          }
+        })
+        .catch(() => { show('❌ Bağlantı hatası, tekrar dene', 'bad'); beep(false); lastCode = ''; })
+        .finally(() => { busy = false; });
+    }
+
+    $('start').addEventListener('click', () => {
+      try { beep.ctx = beep.ctx || new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} // sound needs a tap on iPhone
+      new Html5Qrcode('reader').start({ facingMode: 'environment' }, { fps: 10, qrbox: { width: 250, height: 250 } }, check, () => {})
+        .then(() => { $('start').style.display = 'none'; })
+        .catch(err => show('Kamera açılamadı (' + err + '). Tarayıcı ayarlarından kamera iznini ver.', 'bad'));
+    });
+
+    loadEvents();
+  </script>
+</body>
+</html>

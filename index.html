@@ -11,10 +11,16 @@
   #count { color: #555; margin: 8px 0; min-height: 20px; }
   #reader { width: 100%; max-width: 420px; margin: 8px auto; }
   #start { font-size: 20px; padding: 14px 24px; border: 0; border-radius: 10px; background: #c62828; color: #fff; margin: 8px 0; }
-  #result { font-size: 24px; font-weight: bold; padding: 18px 12px; border-radius: 12px; margin: 8px auto; max-width: 420px; min-height: 30px; }
-  .ok { background: #e8f5e9; color: #1b5e20; }
-  .bad { background: #ffebee; color: #b71c1c; }
-  .wait { background: #f2f2f2; color: #333; }
+  #message { color: #b71c1c; min-height: 20px; }
+  /* Full-screen result: covers the camera while a ticket is checked and shown. */
+  #overlay { position: fixed; inset: 0; z-index: 1000; display: none; flex-direction: column; align-items: center;
+             justify-content: center; padding: 24px; color: #fff; }
+  #overlay.wait { background: #555; }
+  #overlay.ok { background: #2e7d32; }
+  #overlay.bad { background: #c62828; }
+  #ovIcon { font-size: 180px; line-height: 1; font-weight: bold; }
+  #ovText { font-size: 30px; font-weight: bold; margin-top: 24px; max-width: 520px; }
+  #ovHint { font-size: 16px; opacity: .8; margin-top: 24px; }
 </style>
 </head>
 <body>
@@ -23,17 +29,23 @@
   <div id="count"></div>
   <button id="start">📷 Taramayı başlat</button>
   <div id="reader"></div>
-  <div id="result"></div>
+  <div id="message"></div>
+
+  <div id="overlay"><div id="ovIcon"></div><div id="ovText"></div><div id="ovHint"></div></div>
 
   <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
   <script>
     // Paste your web app URL here (Script Properties → WEBAPP_URL; it ends in /exec).
-    const WEBAPP_URL = 'https://script.google.com/macros/s/AKfycbydmC4t9TePpv3K55MI7Ikb8PS5UJ5l3SjH1dLRecd5tE5pB0fDG8DxNEwjJoF_lX_R/exec';
+    const WEBAPP_URL = 'BURAYA_WEB_APP_URL';
+
+    const SHOW_OK_MS = 1500;   // how long a green result stays on screen
+    const SHOW_BAD_MS = 3000;  // how long a red result stays (tap to close earlier)
+    const QUIET_MS = 1000;     // after the result, the camera waits this long before it scans again
+    const SAME_TICKET_MS = 6000; // the same ticket is ignored for this long after its result
 
     const $ = id => document.getElementById(id);
-    let busy = false, lastCode = '', lastTime = 0;
+    let scanner = null, paused = false, closeTimer = null, lastCode = '', lastTime = 0;
 
-    function show(text, cls) { $('result').textContent = text; $('result').className = cls; }
     function showCount(c) { $('count').textContent = c ? 'İçeride: ' + c.inside + ' / ' + c.paid + ' bilet' : ''; }
 
     // Short sound (and vibration on Android): high = OK, low = problem.
@@ -48,6 +60,38 @@
       } catch (e) {}
       if (navigator.vibrate) navigator.vibrate(ok ? 100 : [100, 80, 100]);
     }
+
+    // Full-screen result. state: 'wait', 'ok' or 'bad'.
+    function showOverlay(state, text) {
+      const ov = $('overlay');
+      ov.className = state;
+      $('ovIcon').textContent = state === 'ok' ? '✓' : state === 'bad' ? '✕' : '…';
+      $('ovText').textContent = text;
+      $('ovHint').textContent = state === 'bad' ? 'Kapatmak için dokun' : '';
+      ov.style.display = 'flex';
+    }
+
+    // Stops the camera from reading anything while a ticket is checked and its result is shown.
+    function pauseScanning() {
+      paused = true;
+      try { if (scanner) scanner.pause(true); } catch (e) {}
+    }
+    // Hides the result, then waits QUIET_MS before the camera scans again.
+    function resumeScanning() {
+      clearTimeout(closeTimer);
+      $('overlay').style.display = 'none';
+      setTimeout(() => {
+        try { if (scanner) scanner.resume(); } catch (e) {}
+        paused = false;
+      }, QUIET_MS);
+    }
+    function finish(ok, text) {
+      showOverlay(ok ? 'ok' : 'bad', text);
+      beep(ok);
+      closeTimer = setTimeout(resumeScanning, ok ? SHOW_OK_MS : SHOW_BAD_MS);
+    }
+    // A red result can be closed early by tapping it (green closes by itself).
+    $('overlay').addEventListener('click', () => { if ($('overlay').className === 'bad') resumeScanning(); });
 
     // Loads the events that are still open, with how many paid tickets have checked in.
     function loadEvents() {
@@ -67,7 +111,7 @@
         if (saved && list.some(ev => ev.id === saved)) sel.value = saved;
         else if (list.length === 1) sel.value = list[0].id;
         onEventChange();
-      }).catch(() => show('Etkinlikler yüklenemedi. İnternet bağlantısını ve WEBAPP_URL ayarını kontrol et.', 'bad'));
+      }).catch(() => { $('message').textContent = 'Etkinlikler yüklenemedi. İnternet bağlantısını ve WEBAPP_URL ayarını kontrol et.'; });
     }
 
     function onEventChange() {
@@ -77,34 +121,37 @@
     }
     $('event').addEventListener('change', onEventChange);
 
-    // Checks a scanned ticket for the selected event.
-    function check(code) {
-      const eventId = $('event').value;
-      if (!eventId) { show('Önce etkinliği seç', 'bad'); beep(false); return; }
+    // Called by the camera for every QR it reads.
+    function onScan(code) {
+      if (paused) return;
       const now = Date.now();
-      if (busy || (code === lastCode && now - lastTime < 4000)) return; // the same ticket held in view is checked once
-      busy = true; lastCode = code; lastTime = now;
-      show('Kontrol ediliyor…', 'wait');
+      if (code === lastCode && now - lastTime < SAME_TICKET_MS) return; // the same ticket still in view
+      lastCode = code; lastTime = now;
+      pauseScanning();
+
+      const eventId = $('event').value;
+      if (!eventId) { finish(false, 'Önce etkinliği seç'); return; }
+
+      showOverlay('wait', 'Kontrol ediliyor…');
       fetch(WEBAPP_URL, { method: 'POST', body: new URLSearchParams({ action: 'checkin', code: code, event: eventId }) })
         .then(r => r.json())
         .then(d => {
-          show(d.ok ? '✅ ' + d.name : '❌ ' + d.reason, d.ok ? 'ok' : 'bad');
-          beep(d.ok);
           if (d.count) {
             showCount(d.count);
             const o = $('event').selectedOptions[0];
             if (o) { o.dataset.inside = d.count.inside; o.dataset.paid = d.count.paid; }
           }
+          finish(d.ok, d.ok ? d.name : d.reason);
         })
-        .catch(() => { show('❌ Bağlantı hatası, tekrar dene', 'bad'); beep(false); lastCode = ''; })
-        .finally(() => { busy = false; });
+        .catch(() => { lastCode = ''; finish(false, 'Bağlantı hatası, tekrar dene'); });
     }
 
     $('start').addEventListener('click', () => {
       try { beep.ctx = beep.ctx || new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} // sound needs a tap on iPhone
-      new Html5Qrcode('reader').start({ facingMode: 'environment' }, { fps: 10, qrbox: { width: 250, height: 250 } }, check, () => {})
-        .then(() => { $('start').style.display = 'none'; })
-        .catch(err => show('Kamera açılamadı (' + err + '). Tarayıcı ayarlarından kamera iznini ver.', 'bad'));
+      scanner = new Html5Qrcode('reader');
+      scanner.start({ facingMode: 'environment' }, { fps: 10, qrbox: { width: 250, height: 250 } }, onScan, () => {})
+        .then(() => { $('start').style.display = 'none'; $('message').textContent = ''; })
+        .catch(err => { $('message').textContent = 'Kamera açılamadı (' + err + '). Tarayıcı ayarlarından kamera iznini ver.'; });
     });
 
     loadEvents();
